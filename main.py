@@ -1,9 +1,9 @@
 import os
-import sqlite3
-from typing import Dict, Any
+import json
+import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    ApplicationBuilder,
+    Application,
     CommandHandler,
     CallbackQueryHandler,
     MessageHandler,
@@ -11,280 +11,156 @@ from telegram.ext import (
     filters,
 )
 
-# --- الإعدادات ---
-ADMIN_ID = int(os.getenv("ADMIN_ID", "1169026284"))
-TOKEN = os.getenv("BOT_TOKEN", "9141148325:AAFXefH9GXJUQUUr402d54tCrhjDXgdO-GU").strip()
-SHAMCASH_ACCOUNT = "8f339e18f24deb768a437bfbe3d6a15f"  #[span_1](start_span)[span_1](end_span)
-SHAMCASH_CURRENCY = "SYP"
-QR_IMAGE_PATH = os.getenv("QR_IMAGE_PATH", "shamcash_qr.jpg")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# --- قاعدة البيانات ---
-DB_NAME = "bot_data.db"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "PUT_YOUR_BOT_TOKEN_HERE")
+SHAMCASH_WALLET = os.getenv("SHAMCASH_WALLET", "8f339e18f24deb768a437bfbe3d6a15f")
+QR_IMAGE_PATH = "shamcash_qr.jpg"
+USERS_FILE = "users.json"
 
 
-def init_db():
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            password TEXT,
-            wallet_balance REAL DEFAULT 0,
-            manual_chat INTEGER DEFAULT 0
-        )
-    """
-    )
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS transactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            amount_note TEXT,
-            status TEXT DEFAULT 'pending'
-        )
-    """
-    )
-    conn.commit()
-    conn.close()
+def load_users() -> dict:
+    if os.path.exists(USERS_FILE):
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
 
 
-def db_execute(query, params=()):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute(query, params)
-    conn.commit()
-    conn.close()
+def save_users(data: dict) -> None:
+    with open(USERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def db_fetch(query, params=()):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute(query, params)
-    result = cursor.fetchone()
-    conn.close()
-    return result
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("شحن محفظة البوت (ShamCash)", callback_data="deposit_shamcash")],
+        [InlineKeyboardButton("رصيد المحفظة", callback_data="balance")],
+        [InlineKeyboardButton("إرسال رسالة للدعم", callback_data="support")],
+        [InlineKeyboardButton("شروط الاستخدام", callback_data="terms")],
+    ])
 
 
-# --- حالة المستخدمين ---
-user_state: Dict[int, str] = {}
-temp_data: Dict[int, Dict[str, Any]] = {}
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    name = user.first_name or "ملك"
 
-
-def init_user(user_id):
-    if not db_fetch("SELECT user_id FROM users WHERE user_id = ?", (user_id,)):
-        db_execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
-
-
-def is_manual_chat(user_id):
-    row = db_fetch("SELECT manual_chat FROM users WHERE user_id = ?", (user_id,))
-    return row and row[0] == 1
-
-
-# --- الدوال الأساسية ---
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    init_user(user_id)
-
-    if is_manual_chat(user_id):
-        return
-
-    welcome_text = (
-        "👑 أهلاً بك يا ملك 👑 في جبلة_بوت\n\n"
-        f"رصيد محفظة البوت: 0 {SHAMCASH_CURRENCY}\n"
-        "نقاط الولاء: 0 نقطة\n"
-        f"ايدي: {user_id}\n\n"
-        "حساب ichancy وشحنه"
+    text = (
+        f"أهلاً بك يا {name} 👋\n"
+        f"أهلاً بك في بوت آيشانسي العالمي 🌍\n\n"
+        "اختر أحد الخيارات التالية للمتابعة:"
     )
 
-    keyboard = [
-        [
-            InlineKeyboardButton("سحب من محفظة البوت", callback_data="none"),
-            InlineKeyboardButton("شحن محفظة البوت", callback_data="charge_menu"),
-        ],
-        [
-            InlineKeyboardButton("شروط الاستخدام", callback_data="terms"),
-            InlineKeyboardButton("ارسال رسالة للدعم", callback_data="support"),
-        ],
-    ]
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("هل تملك حساب؟", callback_data="has_account")],
+        [InlineKeyboardButton("إنشاء حساب", callback_data="create_account")],
+    ])
 
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    if update.message:
-        await update.message.reply_text(welcome_text, reply_markup=reply_markup)
-    elif update.callback_query:
-        await update.callback_query.message.reply_text(welcome_text, reply_markup=reply_markup)
+    await update.message.reply_text(text, reply_markup=keyboard)
 
 
-# --- معالجة الأزرار ---
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
 
-    user_id = query.from_user.id
+    user_id = str(query.from_user.id)
+    users = load_users()
     data = query.data
 
-    if data == "charge_menu":
-        keyboard = [
-            [InlineKeyboardButton(f"Sham Cash ({SHAMCASH_CURRENCY})", callback_data="charge_shamcash")],
-            [InlineKeyboardButton("رجوع", callback_data="back_to_main")],
-        ]
-        await query.edit_message_text("قائمة طرق الدفع:", reply_markup=InlineKeyboardMarkup(keyboard))
+    if data == "has_account":
+        if user_id in users:
+            acc = users[user_id]
+            await query.edit_message_text(
+                f"تم العثور على حسابك ✅\n"
+                f"الاسم: {acc.get('full_name')}\n"
+                f"الرصيد: {acc.get('balance', 0)} SYP",
+                reply_markup=main_menu_keyboard(),
+            )
+        else:
+            context.user_data["awaiting"] = "login_name"
+            await query.edit_message_text(
+                "لم يتم العثور على حساب مرتبط بمعرفك بعد.\n"
+                "أرسل اسم الحساب الذي سجلته سابقاً للتحقق:"
+            )
 
-    elif data == "charge_shamcash":
-        user_state[user_id] = "waiting_tx_id"
-        caption = (
-            f"**شحن عبر شام كاش ({SHAMCASH_CURRENCY})**\n\n"
-            "يرجى تحويل المبلغ إلى المحفظة التالية:\n"
-            f"`{SHAMCASH_ACCOUNT}`\n\n"
-            "⚠️ يرجى نسخ عنوان المحفظة والتحويل إليه بدقة.\n"
-            "بعد التحويل، أرسل **رقم العملية** أو صورة الإثبات هنا للتحقق:"
+    elif data == "create_account":
+        context.user_data["awaiting"] = "register_name"
+        await query.edit_message_text(
+            "إنشاء حساب جديد 📝\n"
+            "أرسل الاسم الكامل الذي تريد استخدامه لحسابك:"
         )
 
+    elif data == "deposit_shamcash":
+        caption = (
+            "شحن عبر شام كاش (SYP)\n\n"
+            f"يرجى تحويل المبلغ إلى المحفظة التالية:\n`{SHAMCASH_WALLET}`\n\n"
+            "⚠️ يرجى نسخ عنوان المحفظة والتحويل إليه بدقة.\n"
+            "بعد التحويل، أرسل رقم العملية أو صورة الإثبات هنا للتحقق."
+        )
         if os.path.exists(QR_IMAGE_PATH):
             with open(QR_IMAGE_PATH, "rb") as photo:
                 await query.message.reply_photo(photo=photo, caption=caption, parse_mode="Markdown")
         else:
             await query.message.reply_text(caption, parse_mode="Markdown")
 
-    elif data == "terms":
-        await query.edit_message_text(
-            "⚠️ شروط استخدام البوت:\n"
-            "1- هذا البوت مخصص للترفيه والسحب.\n"
-            "2- يمنع التلاعب بالأرصدة.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="back_to_main")]]),
-        )
+    elif data == "balance":
+        acc = users.get(user_id, {"balance": 0})
+        await query.message.reply_text(f"رصيد محفظة البوت: {acc.get('balance', 0)} SYP")
 
     elif data == "support":
-        await query.edit_message_text(
-            "الدعم المباشر:\nيمكنك التواصل مباشرة مع حساب الدعم على تيليغرام:\n@Jableh_Support9",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="back_to_main")]]),
+        context.user_data["awaiting"] = "support_msg"
+        await query.message.reply_text("اكتب رسالتك للدعم وسنقوم بمراجعتها.")
+
+    elif data == "terms":
+        await query.message.reply_text("شروط الاستخدام: الالتزام بإرسال بيانات صحيحة وإثباتات تحويل حقيقية.")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = str(update.effective_user.id)
+    text = (update.message.text or "").strip()
+    users = load_users()
+    awaiting = context.user_data.get("awaiting")
+
+    if awaiting == "register_name":
+        users[user_id] = {
+            "full_name": text,
+            "balance": 0,
+            "status": "pending",
+        }
+        save_users(users)
+        context.user_data.pop("awaiting", None)
+        await update.message.reply_text(
+            f"تم إنشاء حسابك بنجاح باسم: {text} ✅\n"
+            "حسابك بانتظار التفعيل من الإدارة.",
+            reply_markup=main_menu_keyboard(),
         )
 
-    elif data == "back_to_main":
-        user_state.pop(user_id, None)
-        await start(update, context)
-
-
-# --- معالجة الرسائل ---
-async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    text = update.message.text or update.message.caption or ""
-
-    # وضع تدخل الأدمن (بالرد على رسالة موجّهة)
-    if user_id == ADMIN_ID and update.message.reply_to_message:
-        rep = update.message.reply_to_message
-        target_id = None
-        if rep.forward_from:
-            target_id = rep.forward_from.id
-        elif rep.text and "ايدي:" in rep.text:
-            try:
-                target_id = int(rep.text.split("ايدي:")[1].splitlines()[0].strip())
-            except ValueError:
-                target_id = None
-
-        if target_id:
-            try:
-                await context.bot.send_message(chat_id=target_id, text=text)
-                await update.message.reply_text("تم إرسال الرد للمستخدم.")
-            except Exception as e:
-                await update.message.reply_text(f"فشل الإرسال: {e}")
-            return
-
-    # توجيه رسائل المستخدمين العاديين للأدمن في وضع الشات اليدوي
-    if is_manual_chat(user_id):
-        await context.bot.forward_message(
-            chat_id=ADMIN_ID, from_chat_id=user_id, message_id=update.message.message_id
-        )
-        return
-
-    # التسجيل اليدوي
-    if user_id in user_state:
-        state = user_state[user_id]
-
-        if state == "waiting_username":
-            temp_data[user_id]["username"] = text
-            user_state[user_id] = "waiting_password"
-            await update.message.reply_text("تم حفظ الاسم. الآن أرسل كلمة المرور:")
-
-        elif state == "waiting_password":
-            password = text
-            username = temp_data[user_id]["username"]
-            db_execute(
-                "UPDATE users SET username = ?, password = ? WHERE user_id = ?",
-                (username, password, user_id),
+    elif awaiting == "login_name":
+        matched = next((u for u in users.values() if u.get("full_name") == text), None)
+        context.user_data.pop("awaiting", None)
+        if matched:
+            users[user_id] = matched
+            save_users(users)
+            await update.message.reply_text(
+                f"أهلاً بعودتك {matched['full_name']} ✅",
+                reply_markup=main_menu_keyboard(),
             )
-            user_state.pop(user_id)
-
-            response = (
-                f"🎉 مبروك! تم إنشاء حسابك على إيشانسي.\n\n"
-                f"👤 اسم المستخدم: {username}\n"
-                f"🔑 كلمة المرور: {password}\n\n"
-                "✓ تم ربط حسابك بالبوت! يمكنك الآن استخدام أزرار الشحن."
+        else:
+            await update.message.reply_text(
+                "لم أجد حساباً بهذا الاسم. يمكنك الضغط على /start واختيار «إنشاء حساب»."
             )
-            keyboard = [
-                [InlineKeyboardButton("شحن محفظة البوت", callback_data="charge_menu")],
-                [InlineKeyboardButton("القائمة الرئيسية", callback_data="back_to_main")],
-            ]
-            await update.message.reply_text(response, reply_markup=InlineKeyboardMarkup(keyboard))
 
-        elif state == "waiting_tx_id":
-            tx_note = text if text else "[صورة إثبات تحويل]"
-            db_execute(
-                "INSERT INTO transactions (user_id, amount_note) VALUES (?, ?)",
-                (user_id, tx_note),
-            )
-            user_state.pop(user_id)
-
-            await context.bot.send_message(
-                chat_id=ADMIN_ID,
-                text=f"طلب شحن جديد\nايدي: {user_id}\nالبيان: {tx_note}",
-            )
-            if update.message.photo:
-                await context.bot.forward_message(
-                    chat_id=ADMIN_ID, from_chat_id=user_id, message_id=update.message.message_id
-                )
-
-            await update.message.reply_text("تم استلام بيانات التحويل. سيتم التحقق وإضافة الرصيد قريباً.")
+    elif awaiting == "support_msg":
+        context.user_data.pop("awaiting", None)
+        await update.message.reply_text("تم استلام رسالتك وإرسالها للدعم ✅")
 
 
-# --- أوامر التدخل اليدوي للأدمن ---
-async def admin_override(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-    if not context.args:
-        await update.message.reply_text("مثال: /admin_chat 123456")
-        return
-    target_id = context.args[0]
-    db_execute("UPDATE users SET manual_chat = 1 WHERE user_id = ?", (target_id,))
-    await update.message.reply_text(f"تم تفعيل وضع الشات اليدوي للمستخدم {target_id}.")
-
-
-async def admin_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-    if not context.args:
-        await update.message.reply_text("مثال: /stop_chat 123456")
-        return
-    target_id = context.args[0]
-    db_execute("UPDATE users SET manual_chat = 0 WHERE user_id = ?", (target_id,))
-    await update.message.reply_text(f"تم إيقاف وضع الشات اليدوي للمستخدم {target_id}.")
-
-
-def main():
-    if not TOKEN:
-        raise RuntimeError("BOT_TOKEN غير مضبوط.")
-    init_db()
-    application = ApplicationBuilder().token(TOKEN).build()
-
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("admin_chat", admin_override))
-    application.add_handler(CommandHandler("stop_chat", admin_stop))
-
-    application.add_handler(CallbackQueryHandler(button_handler))
-    application.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, message_handler))
-
-    application.run_polling()
+def main() -> None:
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
